@@ -1,0 +1,203 @@
+# Bluetooth Proxy for LILYGO TTGO T-Display (ESP32) - version 7
+substitutions:
+  name: bt-proxy
+  friendly_name: Bluetooth Proxy
+  gauge_max: "50"   # advertisements per second at a full gauge
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  name_add_mac_suffix: true
+  project:
+    name: "community.tdisplay-bt-proxy"
+    version: "7.0"
+  on_boot:
+    then:
+      - output.turn_on: backlight
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  id: api_server
+  encryption:
+
+ota:
+  - platform: esphome
+
+wifi:
+  id: wifi_net
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  on_connect:
+    - esp32_ble_tracker.start_scan:
+        continuous: true
+  ap:
+    ssid: BT-Proxy-Setup
+    password: bt-proxy-setup
+
+captive_portal:
+improv_serial:
+
+globals:
+  - id: adverts
+    type: int
+    initial_value: "0"
+  - id: rate
+    type: int
+    initial_value: "0"
+  - id: peak
+    type: int
+    initial_value: "0"
+  - id: history
+    type: std::array<int, 60>
+  - id: seen
+    type: std::set<uint64_t>
+  - id: devices
+    type: int
+    initial_value: "0"
+  - id: best_now
+    type: int
+    initial_value: "-127"
+  - id: best
+    type: int
+    initial_value: "-127"
+  - id: page
+    type: int
+    initial_value: "0"
+
+esp32_ble_tracker:
+  scan_parameters:
+    active: true
+    continuous: false
+  on_ble_advertise:
+    then:
+      - lambda: |-
+          id(adverts)++;
+          id(seen).insert(x.address_uint64());
+          if (x.get_rssi() > id(best_now)) id(best_now) = x.get_rssi();
+
+bluetooth_proxy:
+  active: true
+
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          id(rate) = id(adverts);
+          id(adverts) = 0;
+          for (int i = 0; i < 59; i++) id(history)[i] = id(history)[i + 1];
+          id(history)[59] = id(rate);
+          id(peak) = 0;
+          for (int v : id(history)) if (v > id(peak)) id(peak) = v;
+      - component.update: screen
+  - interval: 10s
+    then:
+      - lambda: |-
+          id(devices) = id(seen).size();
+          id(best) = id(best_now);
+          id(seen).clear();
+          id(best_now) = -127;
+
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: GPIO35
+      inverted: true
+    id: page_button
+    internal: true
+    filters:
+      - delayed_on: 20ms
+    on_press:
+      - lambda: id(page) = 1 - id(page);
+      - component.update: screen
+
+output:
+  - platform: gpio
+    pin: GPIO4
+    id: backlight
+
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO19
+
+font:
+  - file: "gfonts://Roboto"
+    id: small
+    size: 13
+  - file: "gfonts://Roboto@500"
+    id: medium
+    size: 20
+  - file: "gfonts://Roboto@500"
+    id: big
+    size: 34
+
+color:
+  - id: white
+    hex: "FFFFFF"
+  - id: grey
+    hex: "8B98A5"
+  - id: dim
+    hex: "1F2A36"
+  - id: blue
+    hex: "0A84FF"
+  - id: cyan
+    hex: "64D2FF"
+  - id: fill
+    hex: "0A3A5C"
+  - id: green
+    hex: "30D158"
+  - id: red
+    hex: "FF453A"
+
+display:
+  - platform: mipi_spi
+    model: T-DISPLAY
+    id: screen
+    rotation: 90
+    update_interval: never
+    lambda: |-
+      it.fill(Color(0x0B, 0x0F, 0x14));
+      if (!id(wifi_net).is_connected()) {
+        it.print(120, 30, id(medium), id(white), TextAlign::CENTER, "WiFi setup");
+        it.print(120, 65, id(small), id(grey), TextAlign::CENTER, "Join WiFi hotspot:");
+        it.print(120, 85, id(small), id(cyan), TextAlign::CENTER, "BT-Proxy-Setup");
+        it.print(120, 112, id(small), id(grey), TextAlign::CENTER, "pass: bt-proxy-setup  192.168.4.1");
+        return;
+      }
+      bool ha = id(api_server).is_connected();
+      it.filled_circle(229, 10, 4, ha ? id(green) : id(red));
+      it.print(220, 3, id(small), id(grey), TextAlign::TOP_RIGHT, ha ? "HA online" : "HA offline");
+      if (id(page) == 0) {
+        it.print(8, 3, id(small), id(grey), "BT PROXY");
+        int pct = std::min(100, id(rate) * 100 / ${gauge_max});
+        it.filled_gauge(78, 104, 68, 54, 100, id(dim));
+        if (pct > 0) it.filled_gauge(78, 104, 68, 54, pct, id(blue));
+        it.printf(78, 86, id(big), id(white), TextAlign::CENTER, "%d", id(rate));
+        it.print(78, 118, id(small), id(grey), TextAlign::CENTER, "adverts/s");
+        it.print(164, 38, id(small), id(grey), "Devices");
+        it.printf(164, 54, id(medium), id(white), "%d", id(devices));
+        it.print(164, 86, id(small), id(grey), "Strongest");
+        if (id(best) > -127) it.printf(164, 102, id(medium), id(green), "%d dB", id(best));
+        else it.print(164, 102, id(medium), id(grey), "--");
+      } else {
+        it.print(8, 3, id(small), id(grey), "Last 60 s");
+        it.printf(8, 20, id(small), id(cyan), "peak %d/s", id(peak));
+        int top = std::max(10, id(peak));
+        for (int y = 48; y <= 92; y += 22) it.horizontal_line(8, y, 224, id(dim));
+        auto h = [&](int i) { return 114 - id(history)[i] * 72 / top; };
+        for (int i = 0; i < 59; i++) {
+          int x0 = 8 + i * 224 / 59, x1 = 8 + (i + 1) * 224 / 59;
+          for (int x = x0; x < x1; x++) {
+            int y = h(i) + (h(i + 1) - h(i)) * (x - x0) / (x1 - x0);
+            it.vertical_line(x, y, 115 - y, id(fill));
+          }
+          it.line(x0, h(i), x1, h(i + 1), id(cyan));
+        }
+        it.print(8, 119, id(small), id(grey), "-60s");
+        it.print(232, 119, id(small), id(grey), TextAlign::TOP_RIGHT, "now");
+      }
